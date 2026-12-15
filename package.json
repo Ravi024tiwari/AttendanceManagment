@@ -1,0 +1,23 @@
+{
+  "name": "attendiq-ai",
+  "private": true,
+  "version": "1.0.0",
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
+  "scripts": {
+    "dev:backend": "npm run dev --workspace=@attendiq/backend",
+    "dev:frontend": "npm run dev --workspace=@attendiq/frontend",
+    "build": "npm run build --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "db:generate": "npm run db:generate --workspace=@attendiq/backend",
+    "db:migrate": "npm run db:migrate --workspace=@attendiq/backend",
+    "db:push": "npm run db:push --workspace=@attendiq/backend"
+  },
+  "engines": {
+    "node": ">=22.0.0",
+    "npm": ">=10.0.0"
+  }
+}
