@@ -106,3 +106,10 @@ export const adminCreateTeacherSchema = z.object({
     .transform((v) => v.toLowerCase()),
   password: z.string().min(8).max(128),
 });
+
+export type RegisterSchoolInput = z.infer<typeof registerSchoolSchema>;
+export type UpdateSchoolSettingsInput = z.infer<typeof updateSchoolSettingsSchema>;
+export type SearchSchoolsQuery = z.infer<typeof searchSchoolsQuerySchema>;
+export type JoinSchoolInput = z.infer<typeof joinSchoolSchema>;
+export type ListJoinRequestsQuery = z.infer<typeof listJoinRequestsQuerySchema>;
+export type CreateTeacherAccountInput = z.infer<typeof adminCreateTeacherSchema>;

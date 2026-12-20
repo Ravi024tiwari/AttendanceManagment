@@ -1,68 +1,105 @@
 import { hashPassword } from "better-auth/crypto";
 import { and, desc, eq, ilike, inArray, or } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
-import type { z } from "zod";
 import { getDb } from "../../db/index.js";
 import type { ActiveSchoolMember, AuthenticatedUser } from "../../middleware/auth.js";
-import {
-  account,
-  schoolMembers,
-  schools,
-  user,
-} from "../../models/index.js";
+import { account, schoolMembers, schools, user } from "../../models/index.js";
 import {
   BadRequestError,
   ConflictError,
   ForbiddenError,
   NotFoundError,
+  isPgUniqueViolation,
 } from "../../utils/errors.js";
-import { recordAuditLog } from "../audit/audit.service.js";
 import type {
-  adminCreateTeacherSchema,
-  joinSchoolSchema,
-  listJoinRequestsQuerySchema,
-  registerSchoolSchema,
-  searchSchoolsQuerySchema,
-  updateSchoolSettingsSchema,
+  CreateTeacherAccountInput,
+  JoinSchoolInput,
+  ListJoinRequestsQuery,
+  RegisterSchoolInput,
+  SearchSchoolsQuery,
+  UpdateSchoolSettingsInput,
 } from "../../validators/school.validator.js";
+import { type DbExecutor, recordAuditLog } from "../audit/audit.service.js";
 
-function isPgUniqueViolation(err: unknown): boolean {
-  return (
-    typeof err === "object" &&
-    err !== null &&
-    "code" in err &&
-    (err as { code?: string }).code === "23505"
-  );
+/**
+ * Prevents one user from holding multiple simultaneous ACTIVE or PENDING school memberships.
+ */
+async function assertNoActiveOrPendingMembership(
+  executor: DbExecutor,
+  userId: string,
+  errorMessage: string,
+): Promise<void> {
+  const existing = await executor
+    .select({ id: schoolMembers.id })
+    .from(schoolMembers)
+    .where(
+      and(
+        eq(schoolMembers.userId, userId),
+        inArray(schoolMembers.status, ["ACTIVE", "PENDING"]),
+      ),
+    )
+    .limit(1);
+
+  if (existing.length > 0) {
+    throw new ConflictError(errorMessage);
+  }
+}
+
+/**
+ * Fetches a PENDING join request scoped to the admin's school, or throws 404/409.
+ */
+async function findPendingJoinRequestOrThrow(
+  executor: DbExecutor,
+  schoolId: string,
+  memberId: string,
+) {
+  const [target] = await executor
+    .select()
+    .from(schoolMembers)
+    .where(
+      and(eq(schoolMembers.id, memberId), eq(schoolMembers.schoolId, schoolId)),
+    )
+    .limit(1);
+
+  if (!target) {
+    throw new NotFoundError("Join request not found");
+  }
+  if (target.status !== "PENDING") {
+    throw new ConflictError(`Join request is already ${target.status}`);
+  }
+  return target;
+}
+
+function buildPendingStudentFields(input: JoinSchoolInput) {
+  return {
+    role: "STUDENT" as const,
+    status: "PENDING" as const,
+    requestedAdmissionNumber: input.admissionNumber,
+    requestedFirstName: input.firstName,
+    requestedLastName: input.lastName,
+    requestedDob: input.dateOfBirth ?? null,
+    requestedGrade: input.grade ?? null,
+    requestedSectionName: input.sectionName ?? null,
+  };
 }
 
 /**
  * Registers a new School tenant and creates the initial ACTIVE ADMIN membership
- * for the authenticated user in a single transaction.
+ * for the authenticated user in one transaction.
  */
 export async function registerSchool(
-  authUser: AuthenticatedUser,
-  input: z.infer<typeof registerSchoolSchema>,
+  currentUser: AuthenticatedUser,
+  input: RegisterSchoolInput,
 ) {
   const db = getDb();
 
   try {
     return await db.transaction(async (tx) => {
-      const existingActiveOrPending = await tx
-        .select({ id: schoolMembers.id })
-        .from(schoolMembers)
-        .where(
-          and(
-            eq(schoolMembers.userId, authUser.id),
-            inArray(schoolMembers.status, ["ACTIVE", "PENDING"]),
-          ),
-        )
-        .limit(1);
-
-      if (existingActiveOrPending.length > 0) {
-        throw new ConflictError(
-          "Your account already has an active or pending school membership",
-        );
-      }
+      await assertNoActiveOrPendingMembership(
+        tx,
+        currentUser.id,
+        "Your account already has an active or pending school membership",
+      );
 
       const [school] = await tx
         .insert(schools)
@@ -87,15 +124,14 @@ export async function registerSchool(
         throw new Error("Failed to create school");
       }
 
-      const now = new Date();
       const [membership] = await tx
         .insert(schoolMembers)
         .values({
           schoolId: school.id,
-          userId: authUser.id,
+          userId: currentUser.id,
           role: "ADMIN",
           status: "ACTIVE",
-          verifiedAt: now,
+          verifiedAt: new Date(),
         })
         .returning();
 
@@ -131,23 +167,21 @@ export async function registerSchool(
 /**
  * Public-safe school discovery for authenticated users looking to join a school.
  */
-export async function searchSchools(
-  query: z.infer<typeof searchSchoolsQuerySchema>,
-) {
+export async function searchSchools(query: SearchSchoolsQuery) {
   const db = getDb();
-  const conditions = [eq(schools.status, "ACTIVE")];
+  const filters = [eq(schools.status, "ACTIVE")];
 
   if (query.schoolCode) {
-    conditions.push(eq(schools.schoolCode, query.schoolCode));
+    filters.push(eq(schools.schoolCode, query.schoolCode));
   } else if (query.q && query.q.length > 0) {
-    const pattern = `%${query.q}%`;
-    const searchExpr = or(
-      ilike(schools.name, pattern),
-      ilike(schools.schoolCode, pattern),
-      ilike(schools.city, pattern),
+    const searchPattern = `%${query.q}%`;
+    const searchFilter = or(
+      ilike(schools.name, searchPattern),
+      ilike(schools.schoolCode, searchPattern),
+      ilike(schools.city, searchPattern),
     );
-    if (searchExpr) {
-      conditions.push(searchExpr);
+    if (searchFilter) {
+      filters.push(searchFilter);
     }
   }
 
@@ -162,20 +196,20 @@ export async function searchSchools(
       timezone: schools.timezone,
     })
     .from(schools)
-    .where(and(...conditions))
+    .where(and(...filters))
     .orderBy(schools.name)
     .limit(query.limit)
     .offset(query.offset);
 }
 
 /**
- * Creates a PENDING STUDENT join request for the specified active school.
- * Teachers cannot self-register for a school; only ADMIN can create teachers.
+ * Submits a PENDING STUDENT join request for an active school.
+ * Teachers cannot self-join; they are created directly by a School Admin.
  */
 export async function requestJoinSchool(
-  authUser: AuthenticatedUser,
+  currentUser: AuthenticatedUser,
   schoolId: string,
-  input: z.infer<typeof joinSchoolSchema>,
+  input: JoinSchoolInput,
 ) {
   if (input.role !== "STUDENT") {
     throw new ForbiddenError(
@@ -187,7 +221,7 @@ export async function requestJoinSchool(
 
   return db.transaction(async (tx) => {
     const [school] = await tx
-      .select({ id: schools.id, status: schools.status, name: schools.name })
+      .select({ id: schools.id, status: schools.status })
       .from(schools)
       .where(eq(schools.id, schoolId))
       .limit(1);
@@ -196,73 +230,45 @@ export async function requestJoinSchool(
       throw new NotFoundError("School not found");
     }
 
-    const activeOrPending = await tx
-      .select({ id: schoolMembers.id, schoolId: schoolMembers.schoolId })
-      .from(schoolMembers)
-      .where(
-        and(
-          eq(schoolMembers.userId, authUser.id),
-          inArray(schoolMembers.status, ["ACTIVE", "PENDING"]),
-        ),
-      )
-      .limit(1);
+    await assertNoActiveOrPendingMembership(
+      tx,
+      currentUser.id,
+      "You already have an active or pending school membership",
+    );
 
-    if (activeOrPending.length > 0) {
-      throw new ConflictError(
-        "You already have an active or pending school membership",
-      );
-    }
-
-    const [existingInSameSchool] = await tx
+    const [previousMembership] = await tx
       .select()
       .from(schoolMembers)
       .where(
         and(
           eq(schoolMembers.schoolId, schoolId),
-          eq(schoolMembers.userId, authUser.id),
+          eq(schoolMembers.userId, currentUser.id),
         ),
       )
       .limit(1);
 
-    let membership;
-    if (existingInSameSchool) {
-      const [updated] = await tx
-        .update(schoolMembers)
-        .set({
-          role: "STUDENT",
-          status: "PENDING",
-          requestedAdmissionNumber: input.admissionNumber,
-          requestedFirstName: input.firstName,
-          requestedLastName: input.lastName,
-          requestedDob: input.dateOfBirth ?? null,
-          requestedGrade: input.grade ?? null,
-          requestedSectionName: input.sectionName ?? null,
-          verifiedBy: null,
-          verifiedAt: null,
-          rejectionReason: null,
-          updatedAt: new Date(),
-        })
-        .where(eq(schoolMembers.id, existingInSameSchool.id))
-        .returning();
-      membership = updated;
-    } else {
-      const [inserted] = await tx
-        .insert(schoolMembers)
-        .values({
-          schoolId,
-          userId: authUser.id,
-          role: "STUDENT",
-          status: "PENDING",
-          requestedAdmissionNumber: input.admissionNumber,
-          requestedFirstName: input.firstName,
-          requestedLastName: input.lastName,
-          requestedDob: input.dateOfBirth ?? null,
-          requestedGrade: input.grade ?? null,
-          requestedSectionName: input.sectionName ?? null,
-        })
-        .returning();
-      membership = inserted;
-    }
+    const pendingFields = buildPendingStudentFields(input);
+
+    const [membership] = previousMembership
+      ? await tx
+          .update(schoolMembers)
+          .set({
+            ...pendingFields,
+            verifiedBy: null,
+            verifiedAt: null,
+            rejectionReason: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(schoolMembers.id, previousMembership.id))
+          .returning()
+      : await tx
+          .insert(schoolMembers)
+          .values({
+            schoolId,
+            userId: currentUser.id,
+            ...pendingFields,
+          })
+          .returning();
 
     if (!membership) {
       throw new Error("Failed to submit join request");
@@ -288,10 +294,10 @@ export async function requestJoinSchool(
 /**
  * Returns the authenticated user's profile and current school membership state.
  */
-export async function getMyProfile(authUser: AuthenticatedUser) {
+export async function getMyProfile(currentUser: AuthenticatedUser) {
   const db = getDb();
 
-  const rows = await db
+  const records = await db
     .select({
       membership: schoolMembers,
       school: {
@@ -306,19 +312,18 @@ export async function getMyProfile(authUser: AuthenticatedUser) {
     })
     .from(schoolMembers)
     .innerJoin(schools, eq(schoolMembers.schoolId, schools.id))
-    .where(eq(schoolMembers.userId, authUser.id))
+    .where(eq(schoolMembers.userId, currentUser.id))
     .orderBy(desc(schoolMembers.updatedAt))
     .limit(5);
 
-  const active = rows.find((r) => r.membership.status === "ACTIVE");
-  const pending = rows.find((r) => r.membership.status === "PENDING");
-  const current = active ?? pending ?? rows[0] ?? null;
+  const active = records.find((r) => r.membership.status === "ACTIVE");
+  const pending = records.find((r) => r.membership.status === "PENDING");
+  const current = active ?? pending ?? records[0] ?? null;
 
-  // Security invariant: if membership is SUSPENDED (e.g. transferred out / left),
-  // do not expose old school details.
+  // Hide school details when membership is SUSPENDED (transferred out / left school)
   if (current && current.membership.status === "SUSPENDED") {
     return {
-      user: authUser,
+      user: currentUser,
       membershipStatus: "SUSPENDED" as const,
       membership: {
         id: current.membership.id,
@@ -331,7 +336,7 @@ export async function getMyProfile(authUser: AuthenticatedUser) {
   }
 
   return {
-    user: authUser,
+    user: currentUser,
     membershipStatus: current ? current.membership.status : ("NONE" as const),
     membership: current ? current.membership : null,
     school: current ? current.school : null,
@@ -342,8 +347,8 @@ export async function getMyProfile(authUser: AuthenticatedUser) {
  * Lists join requests scoped strictly to the Admin's school.
  */
 export async function listJoinRequests(
-  adminMember: ActiveSchoolMember,
-  query: z.infer<typeof listJoinRequestsQuerySchema>,
+  admin: ActiveSchoolMember,
+  query: ListJoinRequestsQuery,
 ) {
   const db = getDb();
 
@@ -370,7 +375,7 @@ export async function listJoinRequests(
     .innerJoin(user, eq(schoolMembers.userId, user.id))
     .where(
       and(
-        eq(schoolMembers.schoolId, adminMember.schoolId),
+        eq(schoolMembers.schoolId, admin.schoolId),
         eq(schoolMembers.status, query.status),
       ),
     )
@@ -383,29 +388,18 @@ export async function listJoinRequests(
  * Approves a PENDING student join request within the Admin's school.
  */
 export async function approveJoinRequest(
-  adminMember: ActiveSchoolMember,
-  targetMemberId: string,
+  admin: ActiveSchoolMember,
+  memberId: string,
 ) {
   const db = getDb();
 
   return db.transaction(async (tx) => {
-    const [target] = await tx
-      .select()
-      .from(schoolMembers)
-      .where(
-        and(
-          eq(schoolMembers.id, targetMemberId),
-          eq(schoolMembers.schoolId, adminMember.schoolId),
-        ),
-      )
-      .limit(1);
+    const target = await findPendingJoinRequestOrThrow(
+      tx,
+      admin.schoolId,
+      memberId,
+    );
 
-    if (!target) {
-      throw new NotFoundError("Join request not found");
-    }
-    if (target.status !== "PENDING") {
-      throw new ConflictError(`Join request is already ${target.status}`);
-    }
     if (target.role !== "STUDENT") {
       throw new BadRequestError("Only student join requests can be approved here");
     }
@@ -415,7 +409,7 @@ export async function approveJoinRequest(
       .update(schoolMembers)
       .set({
         status: "ACTIVE",
-        verifiedBy: adminMember.id,
+        verifiedBy: admin.id,
         verifiedAt: now,
         rejectionReason: null,
         updatedAt: now,
@@ -424,13 +418,13 @@ export async function approveJoinRequest(
       .returning();
 
     await recordAuditLog(tx, {
-      schoolId: adminMember.schoolId,
-      performedBy: adminMember.id,
+      schoolId: admin.schoolId,
+      performedBy: admin.id,
       action: "JOIN_REQUEST_APPROVED",
       entityType: "SchoolMember",
       entityId: target.id,
       oldValue: { status: target.status },
-      newValue: { status: "ACTIVE", verifiedBy: adminMember.id },
+      newValue: { status: "ACTIVE", verifiedBy: admin.id },
     });
 
     return updated;
@@ -441,37 +435,25 @@ export async function approveJoinRequest(
  * Rejects a PENDING student join request within the Admin's school.
  */
 export async function rejectJoinRequest(
-  adminMember: ActiveSchoolMember,
-  targetMemberId: string,
+  admin: ActiveSchoolMember,
+  memberId: string,
   reason: string,
 ) {
   const db = getDb();
 
   return db.transaction(async (tx) => {
-    const [target] = await tx
-      .select()
-      .from(schoolMembers)
-      .where(
-        and(
-          eq(schoolMembers.id, targetMemberId),
-          eq(schoolMembers.schoolId, adminMember.schoolId),
-        ),
-      )
-      .limit(1);
-
-    if (!target) {
-      throw new NotFoundError("Join request not found");
-    }
-    if (target.status !== "PENDING") {
-      throw new ConflictError(`Join request is already ${target.status}`);
-    }
+    const target = await findPendingJoinRequestOrThrow(
+      tx,
+      admin.schoolId,
+      memberId,
+    );
 
     const now = new Date();
     const [updated] = await tx
       .update(schoolMembers)
       .set({
         status: "REJECTED",
-        verifiedBy: adminMember.id,
+        verifiedBy: admin.id,
         verifiedAt: now,
         rejectionReason: reason,
         updatedAt: now,
@@ -480,8 +462,8 @@ export async function rejectJoinRequest(
       .returning();
 
     await recordAuditLog(tx, {
-      schoolId: adminMember.schoolId,
-      performedBy: adminMember.id,
+      schoolId: admin.schoolId,
+      performedBy: admin.id,
       action: "JOIN_REQUEST_REJECTED",
       entityType: "SchoolMember",
       entityId: target.id,
@@ -495,12 +477,12 @@ export async function rejectJoinRequest(
 }
 
 /**
- * Locked workflow: Only a School Admin can register/add a Teacher directly
- * with email + initial password, immediately marking them ACTIVE & verified.
+ * Creates a verified ACTIVE TEACHER account directly from the School Admin portal
+ * using email + initial password inside a single transaction.
  */
 export async function adminCreateTeacherAccount(
-  adminMember: ActiveSchoolMember,
-  input: z.infer<typeof adminCreateTeacherSchema>,
+  admin: ActiveSchoolMember,
+  input: CreateTeacherAccountInput,
 ) {
   const db = getDb();
   const passwordHash = await hashPassword(input.password);
@@ -517,22 +499,11 @@ export async function adminCreateTeacherAccount(
       let createdNewUser = false;
 
       if (existingUser) {
-        const activeOrPending = await tx
-          .select({ id: schoolMembers.id })
-          .from(schoolMembers)
-          .where(
-            and(
-              eq(schoolMembers.userId, existingUser.id),
-              inArray(schoolMembers.status, ["ACTIVE", "PENDING"]),
-            ),
-          )
-          .limit(1);
-
-        if (activeOrPending.length > 0) {
-          throw new ConflictError(
-            "An active or pending account with this email already exists in a school",
-          );
-        }
+        await assertNoActiveOrPendingMembership(
+          tx,
+          existingUser.id,
+          "An active or pending account with this email already exists in a school",
+        );
         userId = existingUser.id;
       } else {
         userId = randomUUID();
@@ -554,54 +525,49 @@ export async function adminCreateTeacherAccount(
       }
 
       const now = new Date();
-      const [existingInThisSchool] = await tx
+      const [previousInSchool] = await tx
         .select()
         .from(schoolMembers)
         .where(
           and(
-            eq(schoolMembers.schoolId, adminMember.schoolId),
+            eq(schoolMembers.schoolId, admin.schoolId),
             eq(schoolMembers.userId, userId),
           ),
         )
         .limit(1);
 
-      let membership;
-      if (existingInThisSchool) {
-        const [reactivated] = await tx
-          .update(schoolMembers)
-          .set({
-            role: "TEACHER",
-            status: "ACTIVE",
-            verifiedBy: adminMember.id,
-            verifiedAt: now,
-            rejectionReason: null,
-            updatedAt: now,
-          })
-          .where(eq(schoolMembers.id, existingInThisSchool.id))
-          .returning();
-        membership = reactivated;
-      } else {
-        const [inserted] = await tx
-          .insert(schoolMembers)
-          .values({
-            schoolId: adminMember.schoolId,
-            userId,
-            role: "TEACHER",
-            status: "ACTIVE",
-            verifiedBy: adminMember.id,
-            verifiedAt: now,
-          })
-          .returning();
-        membership = inserted;
-      }
+      const [membership] = previousInSchool
+        ? await tx
+            .update(schoolMembers)
+            .set({
+              role: "TEACHER",
+              status: "ACTIVE",
+              verifiedBy: admin.id,
+              verifiedAt: now,
+              rejectionReason: null,
+              updatedAt: now,
+            })
+            .where(eq(schoolMembers.id, previousInSchool.id))
+            .returning()
+        : await tx
+            .insert(schoolMembers)
+            .values({
+              schoolId: admin.schoolId,
+              userId,
+              role: "TEACHER",
+              status: "ACTIVE",
+              verifiedBy: admin.id,
+              verifiedAt: now,
+            })
+            .returning();
 
       if (!membership) {
         throw new Error("Failed to create teacher membership");
       }
 
       await recordAuditLog(tx, {
-        schoolId: adminMember.schoolId,
-        performedBy: adminMember.id,
+        schoolId: admin.schoolId,
+        performedBy: admin.id,
         action: "TEACHER_ACCOUNT_CREATED",
         entityType: "SchoolMember",
         entityId: membership.id,
@@ -634,12 +600,12 @@ export async function adminCreateTeacherAccount(
 /**
  * Returns the Admin's own school settings.
  */
-export async function getOwnSchool(adminMember: ActiveSchoolMember) {
+export async function getOwnSchool(admin: ActiveSchoolMember) {
   const db = getDb();
   const [school] = await db
     .select()
     .from(schools)
-    .where(eq(schools.id, adminMember.schoolId))
+    .where(eq(schools.id, admin.schoolId))
     .limit(1);
 
   if (!school) {
@@ -652,8 +618,8 @@ export async function getOwnSchool(adminMember: ActiveSchoolMember) {
  * Updates the Admin's own school settings (timings, timezone, contact details).
  */
 export async function updateOwnSchool(
-  adminMember: ActiveSchoolMember,
-  input: z.infer<typeof updateSchoolSettingsSchema>,
+  admin: ActiveSchoolMember,
+  input: UpdateSchoolSettingsInput,
 ) {
   const db = getDb();
 
@@ -661,16 +627,16 @@ export async function updateOwnSchool(
     const [existing] = await tx
       .select()
       .from(schools)
-      .where(eq(schools.id, adminMember.schoolId))
+      .where(eq(schools.id, admin.schoolId))
       .limit(1);
 
     if (!existing) {
       throw new NotFoundError("School not found");
     }
 
-    const nextStart = input.schoolStartTime ?? existing.schoolStartTime;
-    const nextEnd = input.schoolEndTime ?? existing.schoolEndTime;
-    if (nextStart >= nextEnd) {
+    const nextStartTime = input.schoolStartTime ?? existing.schoolStartTime;
+    const nextEndTime = input.schoolEndTime ?? existing.schoolEndTime;
+    if (nextStartTime >= nextEndTime) {
       throw new BadRequestError(
         "schoolStartTime must be earlier than schoolEndTime",
       );
@@ -687,19 +653,19 @@ export async function updateOwnSchool(
         ...(input.board !== undefined ? { board: input.board } : {}),
         ...(input.logoUrl !== undefined ? { logoUrl: input.logoUrl } : {}),
         ...(input.timezone !== undefined ? { timezone: input.timezone } : {}),
-        schoolStartTime: nextStart,
-        schoolEndTime: nextEnd,
+        schoolStartTime: nextStartTime,
+        schoolEndTime: nextEndTime,
         updatedAt: new Date(),
       })
-      .where(eq(schools.id, adminMember.schoolId))
+      .where(eq(schools.id, admin.schoolId))
       .returning();
 
     await recordAuditLog(tx, {
-      schoolId: adminMember.schoolId,
-      performedBy: adminMember.id,
+      schoolId: admin.schoolId,
+      performedBy: admin.id,
       action: "SCHOOL_SETTINGS_UPDATED",
       entityType: "School",
-      entityId: adminMember.schoolId,
+      entityId: admin.schoolId,
       oldValue: {
         timezone: existing.timezone,
         schoolStartTime: existing.schoolStartTime,

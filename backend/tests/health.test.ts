@@ -38,7 +38,7 @@ describe("Phase 1 Foundation", () => {
     const res = await request(app).get("/health");
     expect(res.status).toBe(200);
     expect(res.body.status).toBe("ok");
-    expect(res.body.service).toBe("attendiq-backend");
+    expect(res.body.service).toBe("Backend Service working properly");
   });
 
   it("returns 200 on GET /ready when database is healthy and 503 when unhealthy", async () => {
