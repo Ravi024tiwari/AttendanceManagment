@@ -105,6 +105,15 @@ export const adminCreateTeacherSchema = z.object({
     .email()
     .transform((v) => v.toLowerCase()),
   password: z.string().min(8).max(128),
+  employeeCode: z.string().trim().min(1).max(40).optional(),
+  designation: z.string().trim().min(2).max(80).optional(),
+  joiningDate: z
+    .string()
+    .regex(dateOnlyRegex, "joiningDate must be YYYY-MM-DD")
+    .optional(),
+  phone: z.string().trim().min(7).max(25).optional(),
+  qualification: z.string().trim().min(2).max(120).optional(),
+  specialization: z.string().trim().min(2).max(120).optional(),
 });
 
 export type RegisterSchoolInput = z.infer<typeof registerSchoolSchema>;

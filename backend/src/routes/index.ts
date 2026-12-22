@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { createAcademicRouter } from "./academic.routes.js";
 import { createCalendarRouter } from "./calendar.routes.js";
+import { createProfilesRouter } from "./profiles.routes.js";
 import { createSchoolRouter } from "./school.routes.js";
 
 /**
@@ -11,5 +12,6 @@ export function createApiRouter(): Router {
   router.use(createSchoolRouter());
   router.use(createAcademicRouter());
   router.use(createCalendarRouter());
+  router.use(createProfilesRouter());
   return router;
 }

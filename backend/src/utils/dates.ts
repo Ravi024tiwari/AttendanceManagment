@@ -175,3 +175,30 @@ export function getSchoolLocalDateTime(
     return { date: iso.slice(0, 10), time: iso.slice(11, 16) };
   }
 }
+
+/**
+ * Shifts a YYYY-MM-DD date string by offsetDays using UTC date arithmetic.
+ */
+export function addDaysToDateOnly(dateStr: string, offsetDays: number): string {
+  const utcMs = parseDateOnlyUtc(dateStr);
+  return formatDateOnlyUtc(utcMs + offsetDays * MS_PER_DAY);
+}
+
+/**
+ * Checks whether two inclusive date ranges [startA, endA] and [startB, endB] overlap.
+ * A null end date means open-ended (unbounded future).
+ */
+export function doDateRangesOverlap(
+  startA: string,
+  endA: string | null,
+  startB: string,
+  endB: string | null,
+): boolean {
+  if (endA !== null && endA < startB) {
+    return false;
+  }
+  if (endB !== null && endB < startA) {
+    return false;
+  }
+  return true;
+}

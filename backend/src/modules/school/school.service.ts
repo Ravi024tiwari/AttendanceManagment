@@ -1,9 +1,7 @@
-import { hashPassword } from "better-auth/crypto";
 import { and, desc, eq, ilike, inArray, or } from "drizzle-orm";
-import { randomUUID } from "node:crypto";
 import { getDb } from "../../db/index.js";
 import type { ActiveSchoolMember, AuthenticatedUser } from "../../middleware/auth.js";
-import { account, schoolMembers, schools, user } from "../../models/index.js";
+import { schoolMembers, schools, teachers, user } from "../../models/index.js";
 import {
   BadRequestError,
   ConflictError,
@@ -20,35 +18,15 @@ import type {
   UpdateSchoolSettingsInput,
 } from "../../validators/school.validator.js";
 import { type DbExecutor, recordAuditLog } from "../audit/audit.service.js";
-
-/**
- * Prevents one user from holding multiple simultaneous ACTIVE or PENDING school memberships.
- */
-async function assertNoActiveOrPendingMembership(
-  executor: DbExecutor,
-  userId: string,
-  errorMessage: string,
-): Promise<void> {
-  const existing = await executor
-    .select({ id: schoolMembers.id })
-    .from(schoolMembers)
-    .where(
-      and(
-        eq(schoolMembers.userId, userId),
-        inArray(schoolMembers.status, ["ACTIVE", "PENDING"]),
-      ),
-    )
-    .limit(1);
-
-  if (existing.length > 0) {
-    throw new ConflictError(errorMessage);
-  }
-}
+import {
+  assertNoActiveOrPendingMembership,
+  provisionActiveSchoolMemberAccount,
+} from "./account.helper.js";
 
 /**
  * Fetches a PENDING join request scoped to the admin's school, or throws 404/409.
  */
-async function findPendingJoinRequestOrThrow(
+export async function findPendingJoinRequestOrThrow(
   executor: DbExecutor,
   schoolId: string,
   memberId: string,
@@ -484,85 +462,49 @@ export async function adminCreateTeacherAccount(
   admin: ActiveSchoolMember,
   input: CreateTeacherAccountInput,
 ) {
+  const hasAnyProfileField = Boolean(
+    input.employeeCode || input.designation || input.joiningDate,
+  );
+  if (
+    hasAnyProfileField &&
+    (!input.employeeCode || !input.designation || !input.joiningDate)
+  ) {
+    throw new BadRequestError(
+      "employeeCode, designation, and joiningDate must all be provided together when creating the teacher profile",
+    );
+  }
+
   const db = getDb();
-  const passwordHash = await hashPassword(input.password);
 
   try {
     return await db.transaction(async (tx) => {
-      const [existingUser] = await tx
-        .select()
-        .from(user)
-        .where(eq(user.email, input.email))
-        .limit(1);
+      const provisioned = await provisionActiveSchoolMemberAccount({
+        tx,
+        schoolId: admin.schoolId,
+        verifiedByMemberId: admin.id,
+        role: "TEACHER",
+        name: input.name,
+        email: input.email,
+        password: input.password,
+      });
 
-      let userId: string;
-      let createdNewUser = false;
-
-      if (existingUser) {
-        await assertNoActiveOrPendingMembership(
-          tx,
-          existingUser.id,
-          "An active or pending account with this email already exists in a school",
-        );
-        userId = existingUser.id;
-      } else {
-        userId = randomUUID();
-        createdNewUser = true;
-        await tx.insert(user).values({
-          id: userId,
-          name: input.name,
-          email: input.email,
-          emailVerified: true,
-        });
-
-        await tx.insert(account).values({
-          id: randomUUID(),
-          accountId: userId,
-          providerId: "credential",
-          userId,
-          password: passwordHash,
-        });
-      }
-
-      const now = new Date();
-      const [previousInSchool] = await tx
-        .select()
-        .from(schoolMembers)
-        .where(
-          and(
-            eq(schoolMembers.schoolId, admin.schoolId),
-            eq(schoolMembers.userId, userId),
-          ),
-        )
-        .limit(1);
-
-      const [membership] = previousInSchool
-        ? await tx
-            .update(schoolMembers)
-            .set({
-              role: "TEACHER",
-              status: "ACTIVE",
-              verifiedBy: admin.id,
-              verifiedAt: now,
-              rejectionReason: null,
-              updatedAt: now,
-            })
-            .where(eq(schoolMembers.id, previousInSchool.id))
-            .returning()
-        : await tx
-            .insert(schoolMembers)
-            .values({
-              schoolId: admin.schoolId,
-              userId,
-              role: "TEACHER",
-              status: "ACTIVE",
-              verifiedBy: admin.id,
-              verifiedAt: now,
-            })
-            .returning();
-
-      if (!membership) {
-        throw new Error("Failed to create teacher membership");
+      let teacherProfile = null;
+      if (input.employeeCode && input.designation && input.joiningDate) {
+        const [createdProfile] = await tx
+          .insert(teachers)
+          .values({
+            schoolId: admin.schoolId,
+            schoolMemberId: provisioned.membership.id,
+            employeeCode: input.employeeCode,
+            designation: input.designation,
+            joiningDate: input.joiningDate,
+            phone: input.phone ?? null,
+            qualification: input.qualification ?? null,
+            specialization: input.specialization ?? null,
+            employmentStatus: "ACTIVE",
+          })
+          .returning();
+        teacherProfile = createdProfile ?? null;
       }
 
       await recordAuditLog(tx, {
@@ -570,28 +512,28 @@ export async function adminCreateTeacherAccount(
         performedBy: admin.id,
         action: "TEACHER_ACCOUNT_CREATED",
         entityType: "SchoolMember",
-        entityId: membership.id,
+        entityId: provisioned.membership.id,
         newValue: {
-          userId,
+          userId: provisioned.user.id,
           email: input.email,
           role: "TEACHER",
           status: "ACTIVE",
-          createdNewUser,
+          createdNewUser: provisioned.createdNewUser,
+          teacherProfileId: teacherProfile?.id ?? null,
         },
       });
 
       return {
-        user: {
-          id: userId,
-          name: existingUser ? existingUser.name : input.name,
-          email: input.email,
-        },
-        membership,
+        user: provisioned.user,
+        membership: provisioned.membership,
+        ...(teacherProfile ? { teacher: teacherProfile } : {}),
       };
     });
   } catch (err) {
     if (isPgUniqueViolation(err)) {
-      throw new ConflictError("Teacher account conflicts with an existing record");
+      throw new ConflictError(
+        "Teacher account or employeeCode conflicts with an existing record",
+      );
     }
     throw err;
   }

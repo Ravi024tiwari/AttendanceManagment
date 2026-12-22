@@ -1,8 +1,8 @@
 import { Router } from "express";
 import { requireActiveMember, requireAuth } from "../middleware/auth.js";
+import { approveStudentJoinAndEnroll } from "../modules/profiles/student.service.js";
 import {
   adminCreateTeacherAccount,
-  approveJoinRequest,
   getMyProfile,
   getOwnSchool,
   listJoinRequests,
@@ -15,6 +15,7 @@ import {
 import { asyncHandler } from "../utils/asyncHandler.js";
 import {
   adminCreateTeacherSchema,
+  approveStudentJoinSchema,
   joinSchoolSchema,
   listJoinRequestsQuerySchema,
   registerSchoolSchema,
@@ -107,8 +108,13 @@ export function createSchoolRouter(): Router {
     requireActiveMember("ADMIN"),
     asyncHandler(async (req, res) => {
       const memberId = uuidParamSchema.parse(req.params.id);
-      const membership = await approveJoinRequest(req.member!, memberId);
-      res.status(200).json({ membership });
+      const input = approveStudentJoinSchema.parse(req.body);
+      const result = await approveStudentJoinAndEnroll(
+        req.member!,
+        memberId,
+        input,
+      );
+      res.status(200).json(result);
     }),
   );
 
