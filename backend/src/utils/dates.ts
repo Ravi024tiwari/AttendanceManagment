@@ -133,3 +133,45 @@ export function buildMasterCalendarDays(
     };
   });
 }
+
+/**
+ * Validates YYYY-MM month filter strings.
+ */
+export function isValidYearMonth(monthStr: string): boolean {
+  return /^\d{4}-(0[1-9]|1[0-2])$/.test(monthStr);
+}
+
+/**
+ * Resolves the current YYYY-MM-DD date and HH:MM time in the school's IANA timezone,
+ * ensuring midnight rollover follows the school's local clock.
+ */
+export function getSchoolLocalDateTime(
+  timezone: string,
+  now: Date = new Date(),
+): { date: string; time: string } {
+  try {
+    const dateFormatter = new Intl.DateTimeFormat("en-CA", {
+      timeZone: timezone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    });
+    const timeFormatter = new Intl.DateTimeFormat("en-GB", {
+      timeZone: timezone,
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+
+    const date = dateFormatter.format(now);
+    const rawTime = timeFormatter.format(now);
+    // Normalize 24:xx edge case in some ICU implementations to 00:xx
+    const time = rawTime.startsWith("24:") ? `00:${rawTime.slice(3)}` : rawTime;
+
+    return { date, time };
+  } catch {
+    // Fallback to UTC if an invalid timezone string was somehow stored
+    const iso = now.toISOString();
+    return { date: iso.slice(0, 10), time: iso.slice(11, 16) };
+  }
+}
